@@ -1,0 +1,416 @@
+# shellcheck shell=ash
+# MouklisOS Optional Google Services - Aaropa early-boot overlay activation
+# Version 4.3.1 - guarded activation plus transactional removal rollback and operation tracing
+#
+# This script is sourced by bootable/aaropa/initrd/init.  It intentionally runs
+# before Android's /init so /product and /system_ext already contain the optional
+# Google payload when Android parses init rc files and starts PackageManager.
+#
+# Google binaries are never stored in the MouklisOS image by this helper.  The
+# payload is prepared later by /system/bin/mouklis_gapps.sh under userdata.
+
+MOUKLIS_GAPPS_TMP_DATA="/tmp/mouklis_gapps_userdata"
+MOUKLIS_GAPPS_TMP_DEV="/tmp/mouklis_gapps_userdata_dev"
+MOUKLIS_GAPPS_TMP_LOWER="/tmp/mouklis_gapps_lower"
+MOUKLIS_GAPPS_DATA_ROOT=""
+MOUKLIS_GAPPS_DATA_TEMP=0
+MOUKLIS_GAPPS_OVERLAY_ACTIVE=0
+
+mouklis_gapps_early_log() {
+    local msg="MOUKLIS_GAPPS_INITRD: $1"
+    echo "$msg" >/dev/kmsg 2>/dev/null
+
+    if command -v mouklis_boot_report_log >/dev/null 2>&1; then
+        mouklis_boot_report_log "Google Services: $1"
+    fi
+
+    if [ -n "$MOUKLIS_GAPPS_DATA_ROOT" ] && [ -d "$MOUKLIS_GAPPS_DATA_ROOT/local/mouklis/gapps" ]; then
+        echo "$msg" >>"$MOUKLIS_GAPPS_DATA_ROOT/local/mouklis/gapps/early-boot.log" 2>/dev/null
+        if command -v mouklis_boot_report_persist_to_root >/dev/null 2>&1; then
+            mouklis_boot_report_persist_to_root "$MOUKLIS_GAPPS_DATA_ROOT" || :
+        fi
+    fi
+}
+
+mouklis_gapps_operation_log() {
+    local base="$1"
+    local stage="$2"
+    local message="$3"
+    local report="$base/last_operation.txt"
+
+    [ -f "$report" ] || return 0
+    printf '%s | %-18s | %s\n' "$(date '+%Y-%m-%d %H:%M:%S %z' 2>/dev/null)" "$stage" "$message" >>"$report" 2>/dev/null || :
+    chmod 0644 "$report" 2>/dev/null || :
+}
+
+mouklis_gapps_overlay_available() {
+    grep -qw overlay /proc/filesystems 2>/dev/null && return 0
+    modprobe overlay >/dev/null 2>&1 || :
+    grep -qw overlay /proc/filesystems 2>/dev/null
+}
+
+mouklis_gapps_release_temp_data() {
+    [ "$MOUKLIS_GAPPS_DATA_TEMP" = "1" ] || return 0
+
+    if [ "$MOUKLIS_GAPPS_OVERLAY_ACTIVE" = "1" ]; then
+        # The overlay keeps references to its upper/work filesystem.  Lazy detach
+        # removes our temporary initrd mountpoint while keeping those references
+        # alive until the overlay itself is released.
+        umount -l "$MOUKLIS_GAPPS_TMP_DATA" >/dev/null 2>&1 || :
+    else
+        umount "$MOUKLIS_GAPPS_TMP_DATA" >/dev/null 2>&1 || \
+            umount -l "$MOUKLIS_GAPPS_TMP_DATA" >/dev/null 2>&1 || :
+    fi
+
+    rm -f "$MOUKLIS_GAPPS_TMP_DEV" 2>/dev/null || :
+}
+
+mouklis_gapps_find_userdata() {
+    local data_line dev fs_type fs_opts major minor mm
+
+    # Directory-backed userdata is already bind-mounted by Aaropa's 2-mount
+    # script at /android/data.  Use it directly and let it survive switch_root.
+    if mountpoint -q /android/data 2>/dev/null; then
+        MOUKLIS_GAPPS_DATA_ROOT="/android/data"
+        MOUKLIS_GAPPS_DATA_TEMP=0
+        return 0
+    fi
+
+    # data.img / physical userdata is represented in /tmp/fstab.real, but Android
+    # normally mounts it later.  Mount it temporarily in the initrd only long
+    # enough to create the overlay.  We do NOT pre-mount /android/data because
+    # Android fs_mgr must remain free to mount /data normally during boot.
+    data_line=$(awk '$1 !~ /^#/ && $2 == "/data" { print; exit }' /tmp/fstab.real 2>/dev/null)
+    [ -n "$data_line" ] || return 1
+
+    set -- $data_line
+    dev=$1
+    fs_type=$3
+    fs_opts=$4
+
+    if [ "$dev" = "/dev/block/by-name/userdata" ]; then
+        mm=$(awk '$1 == "#>userdata" { print $2 " " $3; exit }' /tmp/fstab.real 2>/dev/null)
+        [ -n "$mm" ] || return 1
+        set -- $mm
+        major=$1
+        minor=$2
+
+        rm -f "$MOUKLIS_GAPPS_TMP_DEV"
+        mknod "$MOUKLIS_GAPPS_TMP_DEV" b "$major" "$minor" >/dev/null 2>&1 || return 1
+        dev="$MOUKLIS_GAPPS_TMP_DEV"
+    fi
+
+    rm -rf "$MOUKLIS_GAPPS_TMP_DATA"
+    mkdir -p "$MOUKLIS_GAPPS_TMP_DATA" || return 1
+
+    case "$dev" in
+        /dev/*)
+            if [ -n "$fs_type" ] && [ "$fs_type" != "auto" ]; then
+                mount -t "$fs_type" -o rw,noatime "$dev" "$MOUKLIS_GAPPS_TMP_DATA" >/dev/null 2>&1 || return 1
+            else
+                mount -o rw,noatime "$dev" "$MOUKLIS_GAPPS_TMP_DATA" >/dev/null 2>&1 || return 1
+            fi
+            ;;
+        *)
+            # nodev userdata (9p/virtiofs) keeps its generated mount options.
+            [ -n "$fs_type" ] || return 1
+            [ -n "$fs_opts" ] || fs_opts=defaults
+            mount -t "$fs_type" -o "$fs_opts" "$dev" "$MOUKLIS_GAPPS_TMP_DATA" >/dev/null 2>&1 || return 1
+            ;;
+    esac
+
+    MOUKLIS_GAPPS_DATA_ROOT="$MOUKLIS_GAPPS_TMP_DATA"
+    MOUKLIS_GAPPS_DATA_TEMP=1
+    return 0
+}
+
+mouklis_gapps_unmount_early_overlay() {
+    umount /android/system_ext >/dev/null 2>&1 || :
+    umount /android/product >/dev/null 2>&1 || :
+    umount -l "$MOUKLIS_GAPPS_TMP_LOWER/system_ext" >/dev/null 2>&1 || :
+    umount -l "$MOUKLIS_GAPPS_TMP_LOWER/product" >/dev/null 2>&1 || :
+    MOUKLIS_GAPPS_OVERLAY_ACTIVE=0
+}
+
+mouklis_gapps_disable() {
+    local base="$1"
+    local reason="$2"
+
+    mouklis_gapps_early_log "DISABLED: $reason"
+    rm -f "$base/activation.pending" "$base/boot_attempted" "$base/active.ok" "$base/degraded.status"
+    echo "$reason" >"$base/disabled_after_failed_boot" 2>/dev/null || :
+    chmod 0644 "$base/disabled_after_failed_boot" 2>/dev/null || :
+    sync
+}
+
+mouklis_gapps_mark_degraded() {
+    local base="$1"
+    local reason="$2"
+
+    mouklis_gapps_early_log "DEGRADED: $reason"
+    echo "$reason" >"$base/degraded.status" 2>/dev/null || :
+    chmod 0644 "$base/degraded.status" 2>/dev/null || :
+    sync
+}
+
+mouklis_gapps_handle_early_failure() {
+    local base="$1"
+    local first_activation="$2"
+    local reason="$3"
+
+    if [ "$first_activation" = "1" ]; then
+        mouklis_gapps_disable "$base" "$reason"
+    else
+        # Once Android has previously completed boot with Google Services, do
+        # not permanently remove that package set because of a later transient
+        # early-mount failure.  Preserve active.ok/payload and retry next boot.
+        mouklis_gapps_mark_degraded "$base" "$reason"
+    fi
+}
+
+mouklis_gapps_mount_one() {
+    local target="$1"
+    local upper="$2"
+    local lower="$3"
+    local work="$4"
+    local label="$5"
+
+    [ -d "$target" ] || {
+        mouklis_gapps_early_log "$label target missing: $target"
+        return 1
+    }
+    [ -d "$upper" ] || {
+        mouklis_gapps_early_log "$label payload missing: $upper"
+        return 1
+    }
+
+    rm -rf "$lower" "$work"
+    mkdir -p "$lower" "$work" || return 1
+
+    mount --bind "$target" "$lower" >/dev/null 2>&1 || {
+        mouklis_gapps_early_log "Unable to create $label lower bind mount"
+        return 1
+    }
+    mount -o remount,bind,ro "$lower" >/dev/null 2>&1 || :
+
+    mount -t overlay overlay \
+        -o "lowerdir=$lower,upperdir=$upper,workdir=$work" \
+        "$target" >/dev/null 2>&1 || {
+        mouklis_gapps_early_log "$label overlay mount failed"
+        umount "$lower" >/dev/null 2>&1 || :
+        return 1
+    }
+
+    mouklis_gapps_early_log "$label overlay mounted on $target"
+    return 0
+}
+
+setup_mouklis_gapps() {
+    local base payload product_upper system_ext_upper work_root
+    local marker activation attempt active disabled degraded remove_pending
+    local removal_in_progress removal_boot_attempted removal_backup removal_failed
+    local product_ok=0 system_ext_ok=0 first_activation=0
+
+    # Never alter the installer or recovery environments.
+    [ "$INSTALL" ] && return 0
+    [ "$RCVRY" ] && return 0
+
+    mouklis_gapps_find_userdata || {
+        echo "MOUKLIS_GAPPS_INITRD: userdata is not available for early GApps activation" >/dev/kmsg 2>/dev/null
+        return 0
+    }
+
+    base="$MOUKLIS_GAPPS_DATA_ROOT/local/mouklis/gapps"
+    payload="$base/payload"
+    product_upper="$payload/product"
+    system_ext_upper="$payload/system_ext"
+    work_root="$base/work"
+    marker="$base/installed.ok"
+    activation="$base/activation.pending"
+    attempt="$base/boot_attempted"
+    active="$base/active.ok"
+    disabled="$base/disabled_after_failed_boot"
+    degraded="$base/degraded.status"
+    remove_pending="$base/remove.pending"
+    removal_in_progress="$base/removal.in_progress"
+    removal_boot_attempted="$base/removal.boot_attempted"
+    removal_backup="$base/payload.removal-backup"
+    removal_failed="$base/removal_failed.status"
+
+    # If the first boot without Google never reached Android boot_completed, the
+    # guarded removal transaction is considered failed. Restore the exact payload
+    # that was active before removal and continue this boot with the known-good
+    # Google overlay instead of leaving MouklisOS in a boot loop.
+    if [ -f "$removal_in_progress" ] && [ -f "$removal_boot_attempted" ]; then
+        if [ -d "$removal_backup" ]; then
+            mouklis_gapps_early_log "Previous Google Services removal did not complete; restoring rollback payload"
+            mouklis_gapps_operation_log "$base" "remove-rollback" "Previous removal boot did not reach boot_completed; restoring the known-good Google payload."
+            rm -rf "$payload"
+            mv "$removal_backup" "$payload" >/dev/null 2>&1 || {
+                mouklis_gapps_early_log "CRITICAL: unable to restore Google Services removal rollback payload"
+                mouklis_gapps_release_temp_data
+                return 0
+            }
+            rm -f "$remove_pending" "$removal_in_progress" "$removal_boot_attempted"
+            echo "Google Services removal was rolled back because Android did not reach boot completion without the payload." >"$removal_failed" 2>/dev/null || :
+            chmod 0644 "$removal_failed" 2>/dev/null || :
+            sync
+        else
+            mouklis_gapps_early_log "Removal rollback marker exists but backup payload is missing; booting original MouklisOS without Google overlays"
+            rm -f "$remove_pending" "$removal_in_progress" "$removal_boot_attempted"
+            sync
+            mouklis_gapps_release_temp_data
+            return 0
+        fi
+    fi
+
+    if [ -f "$remove_pending" ]; then
+        mouklis_gapps_early_log "Starting guarded Google Services removal boot"
+
+        [ -d "$payload" ] || {
+            mouklis_gapps_early_log "Google Services removal requested but active payload is missing; clearing stale request"
+            rm -f "$remove_pending"
+            sync
+            mouklis_gapps_release_temp_data
+            return 0
+        }
+
+        rm -rf "$removal_backup"
+        mv "$payload" "$removal_backup" >/dev/null 2>&1 || {
+            mouklis_gapps_early_log "Unable to stage Google Services rollback backup; removal cancelled"
+            rm -f "$remove_pending"
+            sync
+            mouklis_gapps_release_temp_data
+            return 0
+        }
+
+        echo "removal_in_progress=1" >"$removal_in_progress" 2>/dev/null || :
+        echo "removal_boot_attempted=1" >"$removal_boot_attempted" 2>/dev/null || :
+        chmod 0644 "$removal_in_progress" "$removal_boot_attempted" 2>/dev/null || :
+        rm -f "$remove_pending" "$removal_failed"
+        sync
+
+        mouklis_gapps_operation_log "$base" "remove-boot" "Payload moved to rollback backup; booting once without Google overlays."
+        mouklis_gapps_early_log "Google payload held in rollback backup; booting once without Google overlays"
+        mouklis_gapps_release_temp_data
+        return 0
+    fi
+
+    [ -f "$marker" ] || {
+        mouklis_gapps_release_temp_data
+        return 0
+    }
+
+    if [ -f "$disabled" ]; then
+        mouklis_gapps_early_log "Google Services remain disabled after the previous failed activation"
+        mouklis_gapps_release_temp_data
+        return 0
+    fi
+
+    # A pending first activation that already has boot_attempted means Android
+    # never reached sys.boot_completed on the previous try.  Fail open and boot
+    # the untouched MouklisOS system instead of creating a reboot loop.
+    if [ -f "$activation" ] && [ -f "$attempt" ] && [ ! -f "$active" ]; then
+        mouklis_gapps_disable "$base" "Previous Google Services activation did not reach boot completion; automatically disabled for recovery."
+        mouklis_gapps_release_temp_data
+        return 0
+    fi
+
+    # Migration safety for payloads prepared by an older installer: treat an
+    # installed-but-never-verified payload as a fresh guarded activation.
+    if [ ! -f "$active" ] && [ ! -f "$activation" ]; then
+        echo "activation_pending=1" >"$activation" 2>/dev/null || {
+            mouklis_gapps_release_temp_data
+            return 0
+        }
+        chmod 0644 "$activation" 2>/dev/null || :
+    fi
+
+    if [ -f "$activation" ] && [ ! -f "$active" ]; then
+        first_activation=1
+        echo "boot_attempted=1" >"$attempt" 2>/dev/null || {
+            mouklis_gapps_release_temp_data
+            return 0
+        }
+        chmod 0644 "$attempt" 2>/dev/null || :
+        rm -f "$degraded"
+        sync
+        mouklis_gapps_operation_log "$base" "activation-boot" "Aaropa is starting the guarded first activation boot."
+        mouklis_gapps_early_log "Starting guarded first Google Services activation"
+    else
+        mouklis_gapps_early_log "Mounting previously verified Google Services payload"
+    fi
+
+    if ! mouklis_gapps_overlay_available; then
+        mouklis_gapps_handle_early_failure "$base" "$first_activation" "OverlayFS is unavailable in the Aaropa initrd; Google Services could not be mounted."
+        mouklis_gapps_release_temp_data
+        return 0
+    fi
+
+    [ -d "$product_upper" ] && [ -d "$system_ext_upper" ] || {
+        mouklis_gapps_handle_early_failure "$base" "$first_activation" "Google Services payload is incomplete; expected product/system_ext trees are missing."
+        mouklis_gapps_release_temp_data
+        return 0
+    }
+
+    rm -rf "$work_root/product" "$work_root/system_ext" "$MOUKLIS_GAPPS_TMP_LOWER"
+    mkdir -p "$work_root/product" "$work_root/system_ext" \
+        "$MOUKLIS_GAPPS_TMP_LOWER/product" "$MOUKLIS_GAPPS_TMP_LOWER/system_ext" || {
+        mouklis_gapps_handle_early_failure "$base" "$first_activation" "Unable to prepare early Google Services overlay directories."
+        mouklis_gapps_release_temp_data
+        return 0
+    }
+
+    mouklis_gapps_mount_one \
+        /android/product \
+        "$product_upper" \
+        "$MOUKLIS_GAPPS_TMP_LOWER/product" \
+        "$work_root/product" \
+        product && product_ok=1
+
+    mouklis_gapps_mount_one \
+        /android/system_ext \
+        "$system_ext_upper" \
+        "$MOUKLIS_GAPPS_TMP_LOWER/system_ext" \
+        "$work_root/system_ext" \
+        system_ext && system_ext_ok=1
+
+    if [ "$product_ok" != "1" ] || [ "$system_ext_ok" != "1" ]; then
+        mouklis_gapps_unmount_early_overlay
+        mouklis_gapps_handle_early_failure "$base" "$first_activation" "Google Services early overlay activation was incomplete."
+        mouklis_gapps_release_temp_data
+        return 0
+    fi
+
+    MOUKLIS_GAPPS_OVERLAY_ACTIVE=1
+
+    # MindTheGapps removes AOSP Provision whenever Google SetupWizard is present.
+    # Removing it through the merged OverlayFS view creates a persistent whiteout
+    # in the system_ext upperdir without touching the read-only MouklisOS image.
+    if [ -d /android/system_ext/priv-app/SetupWizard ] && \
+       [ -e /android/system_ext/priv-app/Provision ]; then
+        rm -rf /android/system_ext/priv-app/Provision >/dev/null 2>&1 || {
+            mouklis_gapps_unmount_early_overlay
+            mouklis_gapps_handle_early_failure "$base" "$first_activation" "Unable to hide AOSP Provision while Google SetupWizard is active."
+            mouklis_gapps_release_temp_data
+            return 0
+        }
+        mouklis_gapps_early_log "AOSP Provision hidden for Google SetupWizard"
+    fi
+
+    # Drop the temporary lower bind mount names.  OverlayFS keeps its own
+    # references, so the merged /android/product and /android/system_ext mounts
+    # remain valid across switch_root.
+    umount -l "$MOUKLIS_GAPPS_TMP_LOWER/system_ext" >/dev/null 2>&1 || :
+    umount -l "$MOUKLIS_GAPPS_TMP_LOWER/product" >/dev/null 2>&1 || :
+
+    mouklis_gapps_operation_log "$base" "aaropa-mounted" "product and system_ext overlays are mounted and ready before Android init."
+    mouklis_gapps_early_log "Google Services are ready before Android init"
+
+    # For image/block-backed userdata, detach the temporary initrd mount.  The
+    # overlay keeps the upper/work filesystem references; Android can then mount
+    # the same userdata normally at /data through fs_mgr.
+    mouklis_gapps_release_temp_data
+
+    return 0
+}

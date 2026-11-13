@@ -1,0 +1,140 @@
+# shellcheck shell=ash
+# By Shadichy <shadichy.dev@gmail.com>
+# Last updated 2024/10/01
+#
+# License: GNU Public License
+# We explicitly grant the right to use the scripts
+# with Android-x86 project.
+#
+
+to_mntpt() {
+	case "$1" in
+	bootloader) echo /boot ;;
+	esp) echo /boot/efi ;;
+	userdata) echo /data ;;
+	/*) echo "$1" ;;
+	*) return 1 ;;
+	esac
+}
+
+handle_fstab_line() {
+	local device=$1 target=$2 # type=$3 flags=$4 vold_flags=$5
+
+	if command -v mouklis_boot_report_log >/dev/null 2>&1; then
+		mouklis_boot_report_log "fstab entry: source=$1 target=$2 type=${3:-auto} flags=${4:-default}"
+	fi
+
+	# shellcheck disable=SC3060,SC2016
+	case "$1" in
+	*'$SLOT'*) if [ "$SLOT" ]; then
+		local s _ss
+		for s in _a _b; do
+			handle_fstab_line "${1//'$SLOT'/"$s"}" "${2//'$SLOT'/"$s"}" "$3" "$4" "$5"
+		done
+	else
+		handle_fstab_line "${1//'$SLOT'/}" "${2//'$SLOT'/}" "$3" "$4" "$5"
+	fi && return $? ;;
+	'$FS'*)
+		device=${1//'$FS'/"/mnt/$SRC"}
+		if [ -f "$device" ]; then
+			handle_fstab_line "/dev/loop$(setup_loop "$device")" "$2" "$3" "$4" "$5"
+		elif [ -d "$device" ]; then
+			mount --bind "$device" "$MODE_BASE$(to_mntpt "$2")"
+			if command -v mouklis_boot_report_log >/dev/null 2>&1; then
+				if mountpoint -q "$MODE_BASE$(to_mntpt "$2")" 2>/dev/null; then
+					mouklis_boot_report_log "bind mount ready: $2 -> $MODE_BASE$(to_mntpt "$2")"
+				else
+					mouklis_boot_report_log "WARNING: bind mount did not become active for $2"
+				fi
+			fi
+		fi
+		return $?
+		;;
+	*) device=$(find_device "$1") ;;
+	esac
+
+	# Check if device is a block device
+	case "$device" in
+	/dev/*)
+		# Get major and minor of device
+		# shellcheck disable=SC2012
+		echo "#>$2 $(ls -ld "$device" | awk '{print $5$6}' | tr ',' ' ')"
+
+		if target=$(to_mntpt "$2"); then
+			echo "/dev/block/by-name/$2 $target $3 $4 $5"
+		fi
+
+		case "$2" in
+		"system$SLOT")
+			# Keep system read-only unless rw is requested
+			mount ${3:+-t "$3"} ${4:+-o "$4"} -r "$device" /android
+			if command -v mouklis_boot_report_log >/dev/null 2>&1; then
+				if mountpoint -q /android 2>/dev/null; then
+					mouklis_boot_report_log "system mounted read-only at /android from $device"
+				else
+					mouklis_boot_report_log "ERROR: system mount is not active at /android"
+				fi
+			fi
+
+			# Loop mount system.img
+			local _img=/android/system.img
+			[ -f $_img ] && mount $_img /android
+
+			# Link libraries
+			ln -s android/system android/vendor /
+			ln -s /vendor/firmware /system/lib/modules /lib
+			mkdir -p /lib/modules
+			ln -s /system/lib/modules /lib/modules/"$(uname -r)"
+			;;
+		*) ;;
+		esac
+
+		return $?
+		;;
+	*) ;;
+	esac
+
+	if [ "$3" ]; then
+		# Check if device is a nodev-type filesystem
+		local is_nodev
+		if is_nodev=$(grep -w "$3" /proc/filesystems); then
+			# Modprobe for specific filesystems if needed
+			case "$3" in
+			9p) modprobe 9pnet_virtio ;;
+			*) ;;
+			esac
+
+			case "$is_nodev" in
+			nodev*) echo "$1 $(to_mntpt "$2") $3 $4 $5" ;;
+			*) ;;
+			esac
+			return $?
+		fi
+	fi
+
+	return 1
+}
+
+process_fstab() {
+	touch /tmp/fstab.real
+	local line
+	while read -r line; do
+		# shellcheck disable=SC2086
+		case "$line" in
+		'#'*) ;;
+		*) handle_fstab_line $line ;;
+		esac
+	done </tmp/fstab.mirror >>/tmp/fstab.real
+}
+
+link_fstab() {
+	ROOT_FSTAB=$(ls $MODE_BASE/fstab.*)
+	fstab=${REAL_FSTAB:-$ROOT_FSTAB}
+
+	cat $fstab >>/tmp/fstab.real
+	mount --bind /tmp/fstab.real $fstab
+
+	if [ "$REAL_FSTAB" ]; then
+		mount --bind /tmp/fstab.real $ROOT_FSTAB
+	fi
+}

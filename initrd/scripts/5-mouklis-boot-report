@@ -1,0 +1,204 @@
+# shellcheck shell=ash
+# MouklisOS Diagnostics - Aaropa early boot report collector
+# Version 3 - lifecycle archive + planned reboot/watchdog evidence preservation
+#
+# Sourced by bootable/aaropa/initrd/init.  The collector keeps the live report
+# in /tmp and periodically mirrors it to userdata so the Android-side
+# Diagnostics finalizer can publish one report for the current boot.
+
+MOUKLIS_BOOT_REPORT_TMP="/tmp/mouklis_boot_report.txt"
+MOUKLIS_BOOT_REPORT_DATA_MNT="/tmp/mouklis_boot_report_userdata"
+MOUKLIS_BOOT_REPORT_DATA_DEV="/tmp/mouklis_boot_report_userdata_dev"
+MOUKLIS_BOOT_REPORT_BOOT_ID="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
+
+mouklis_boot_report_uptime() {
+    awk '{print $1}' /proc/uptime 2>/dev/null | head -n 1
+}
+
+mouklis_boot_report_log() {
+    local msg="$1"
+    local up
+    up=$(mouklis_boot_report_uptime)
+    [ -n "$up" ] || up="?"
+
+    printf '[initrd +%ss] %s\n' "$up" "$msg" >>"$MOUKLIS_BOOT_REPORT_TMP" 2>/dev/null || :
+    echo "MOUKLIS_BOOT: $msg" >/dev/kmsg 2>/dev/null || :
+}
+
+mouklis_boot_report_start() {
+    : >"$MOUKLIS_BOOT_REPORT_TMP" 2>/dev/null || return 1
+    {
+        echo "MouklisOS Boot Report"
+        echo "Report format: 3"
+        echo "Phase: Aaropa early boot"
+        echo "Kernel: $(uname -r 2>/dev/null)"
+        echo "Architecture: $(uname -m 2>/dev/null)"
+        echo "Boot ID: $MOUKLIS_BOOT_REPORT_BOOT_ID"
+        echo "Command line: $(cat /proc/cmdline 2>/dev/null)"
+        echo
+        echo "===== EARLY BOOT TIMELINE ====="
+    } >>"$MOUKLIS_BOOT_REPORT_TMP" 2>/dev/null
+
+    mouklis_boot_report_log "Aaropa boot report collector started"
+}
+
+
+mouklis_boot_report_prepare_session_to_root() {
+    local data_root="$1"
+    local dir previous previous_new old_boot_id current_info
+
+    [ -n "$data_root" ] || return 1
+    [ -n "$MOUKLIS_BOOT_REPORT_BOOT_ID" ] || MOUKLIS_BOOT_REPORT_BOOT_ID="unknown-$(cat /proc/uptime 2>/dev/null | cut -d' ' -f1)"
+
+    dir="$data_root/local/mouklis/diagnostics"
+    previous="$dir/previous_session"
+    previous_new="$dir/previous_session.new"
+    current_info="$dir/current_session.info"
+
+    mkdir -p "$dir" >/dev/null 2>&1 || return 1
+    chmod 0755 "$data_root/local/mouklis" "$dir" >/dev/null 2>&1 || :
+
+    old_boot_id=$(cat "$dir/current_boot_id" 2>/dev/null)
+
+    # One-time migration from Diagnostics V1: V1 had latest_boot.txt but did not
+    # persist a kernel boot id or runtime journal. Preserve that report as the
+    # previous session instead of losing it on the first V2 boot.
+    if [ -z "$old_boot_id" ] && [ -f "$dir/latest_boot.txt" ]; then
+        rm -rf "$previous_new"
+        mkdir -p "$previous_new" >/dev/null 2>&1 || return 1
+        cp "$dir/latest_boot.txt" "$previous_new/boot_report.txt" 2>/dev/null || :
+        printf 'boot_id=legacy-v1-unknown\narchived_by_boot_id=%s\n' "$MOUKLIS_BOOT_REPORT_BOOT_ID" >"$previous_new/archive.info" 2>/dev/null || :
+        rm -rf "$previous"
+        mv "$previous_new" "$previous" >/dev/null 2>&1 || :
+    fi
+
+    # A different kernel boot id means the files in current_* belong to the
+    # previous system session. Archive them before anything from this boot can
+    # overwrite them. Framework/Zygote restarts do not change this boot id.
+    if [ -n "$old_boot_id" ] && [ "$old_boot_id" != "$MOUKLIS_BOOT_REPORT_BOOT_ID" ]; then
+        rm -rf "$previous_new"
+        mkdir -p "$previous_new" >/dev/null 2>&1 || return 1
+
+        [ -f "$dir/latest_boot.txt" ] && cp "$dir/latest_boot.txt" "$previous_new/boot_report.txt" 2>/dev/null || :
+        [ -f "$dir/runtime_current.log" ] && cp "$dir/runtime_current.log" "$previous_new/runtime.log" 2>/dev/null || :
+        [ -f "$dir/watchdog_current.txt" ] && cp "$dir/watchdog_current.txt" "$previous_new/watchdog.txt" 2>/dev/null || :
+        [ -f "$dir/shutdown_current.info" ] && cp "$dir/shutdown_current.info" "$previous_new/shutdown.info" 2>/dev/null || :
+        [ -f "$dir/planned_reboot_current.info" ] && cp "$dir/planned_reboot_current.info" "$previous_new/planned_reboot.info" 2>/dev/null || :
+        [ -f "$current_info" ] && cp "$current_info" "$previous_new/session.info" 2>/dev/null || :
+        printf 'boot_id=%s\narchived_by_boot_id=%s\n' "$old_boot_id" "$MOUKLIS_BOOT_REPORT_BOOT_ID" >"$previous_new/archive.info" 2>/dev/null || :
+
+        rm -rf "$previous"
+        mv "$previous_new" "$previous" >/dev/null 2>&1 || :
+    fi
+
+    # Initialize this kernel session only once. If Android's framework restarts,
+    # the same boot id remains and the runtime journal is intentionally preserved.
+    if [ "$old_boot_id" != "$MOUKLIS_BOOT_REPORT_BOOT_ID" ]; then
+        # The previous finalized report was archived above. Remove the live copy now so Android
+        # Diagnostics can never mistake a previous kernel session for the current boot while the
+        # new boot is still being finalized.
+        rm -f "$dir/latest_boot.txt" "$dir/latest_boot.txt.new"
+        rm -f "$dir/runtime_current.log" "$dir/watchdog_current.txt" \
+            "$dir/shutdown_current.info" "$dir/planned_reboot_current.info"
+        {
+            echo "boot_id=$MOUKLIS_BOOT_REPORT_BOOT_ID"
+            echo "started_epoch=$(date +%s 2>/dev/null)"
+            echo "started=$(date '+%Y-%m-%d %H:%M:%S %z' 2>/dev/null)"
+            echo "kernel=$(uname -r 2>/dev/null)"
+            echo "architecture=$(uname -m 2>/dev/null)"
+            echo "cmdline=$(cat /proc/cmdline 2>/dev/null)"
+        } >"$current_info" 2>/dev/null || :
+        printf '%s\n' "$MOUKLIS_BOOT_REPORT_BOOT_ID" >"$dir/current_boot_id" 2>/dev/null || :
+        chmod 0644 "$current_info" "$dir/current_boot_id" 2>/dev/null || :
+        sync
+    fi
+
+    return 0
+}
+
+mouklis_boot_report_persist_to_root() {
+    local data_root="$1"
+    local dir tmp_out
+
+    [ -n "$data_root" ] || return 1
+    [ -f "$MOUKLIS_BOOT_REPORT_TMP" ] || return 1
+
+    dir="$data_root/local/mouklis/diagnostics"
+    tmp_out="$dir/early_boot.log.new"
+
+    mouklis_boot_report_prepare_session_to_root "$data_root" || return 1
+
+    mkdir -p "$dir" >/dev/null 2>&1 || return 1
+    chmod 0755 "$data_root/local/mouklis" "$dir" >/dev/null 2>&1 || :
+
+    cp "$MOUKLIS_BOOT_REPORT_TMP" "$tmp_out" >/dev/null 2>&1 || return 1
+    chmod 0644 "$tmp_out" >/dev/null 2>&1 || :
+    mv -f "$tmp_out" "$dir/early_boot.log" >/dev/null 2>&1 || return 1
+    chmod 0644 "$dir/early_boot.log" >/dev/null 2>&1 || :
+    sync
+    return 0
+}
+
+mouklis_boot_report_persist() {
+    local data_line dev fs_type fs_opts major minor mm data_root temp_mount=0
+
+    [ -f "$MOUKLIS_BOOT_REPORT_TMP" ] || return 1
+
+    # Directory-backed userdata can already exist directly under /android/data.
+    if mountpoint -q /android/data 2>/dev/null; then
+        mouklis_boot_report_persist_to_root /android/data
+        return $?
+    fi
+
+    # Physical/data.img userdata is normally mounted by Android later.  Mirror
+    # the report through a short-lived initrd mount without claiming /android/data.
+    data_line=$(awk '$1 !~ /^#/ && $2 == "/data" { print; exit }' /tmp/fstab.real 2>/dev/null)
+    [ -n "$data_line" ] || return 1
+
+    set -- $data_line
+    dev=$1
+    fs_type=$3
+    fs_opts=$4
+
+    if [ "$dev" = "/dev/block/by-name/userdata" ]; then
+        mm=$(awk '$1 == "#>userdata" { print $2 " " $3; exit }' /tmp/fstab.real 2>/dev/null)
+        [ -n "$mm" ] || return 1
+        set -- $mm
+        major=$1
+        minor=$2
+
+        rm -f "$MOUKLIS_BOOT_REPORT_DATA_DEV" >/dev/null 2>&1 || :
+        mknod "$MOUKLIS_BOOT_REPORT_DATA_DEV" b "$major" "$minor" >/dev/null 2>&1 || return 1
+        dev="$MOUKLIS_BOOT_REPORT_DATA_DEV"
+    fi
+
+    rm -rf "$MOUKLIS_BOOT_REPORT_DATA_MNT"
+    mkdir -p "$MOUKLIS_BOOT_REPORT_DATA_MNT" || return 1
+
+    case "$dev" in
+        /dev/*)
+            if [ -n "$fs_type" ] && [ "$fs_type" != "auto" ]; then
+                mount -t "$fs_type" -o rw,noatime "$dev" "$MOUKLIS_BOOT_REPORT_DATA_MNT" >/dev/null 2>&1 || return 1
+            else
+                mount -o rw,noatime "$dev" "$MOUKLIS_BOOT_REPORT_DATA_MNT" >/dev/null 2>&1 || return 1
+            fi
+            ;;
+        *)
+            [ -n "$fs_type" ] || return 1
+            [ -n "$fs_opts" ] || fs_opts=defaults
+            mount -t "$fs_type" -o "$fs_opts" "$dev" "$MOUKLIS_BOOT_REPORT_DATA_MNT" >/dev/null 2>&1 || return 1
+            ;;
+    esac
+
+    temp_mount=1
+    data_root="$MOUKLIS_BOOT_REPORT_DATA_MNT"
+    mouklis_boot_report_persist_to_root "$data_root"
+    local rc=$?
+
+    [ "$temp_mount" = "1" ] && {
+        umount "$MOUKLIS_BOOT_REPORT_DATA_MNT" >/dev/null 2>&1 || \
+            umount -l "$MOUKLIS_BOOT_REPORT_DATA_MNT" >/dev/null 2>&1 || :
+    }
+    rm -f "$MOUKLIS_BOOT_REPORT_DATA_DEV" >/dev/null 2>&1 || :
+    return $rc
+}
